@@ -1,0 +1,136 @@
+import os
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify
+from datetime import datetime
+import json
+import requests
+from geopy.distance import geodesic
+
+app = Flask(__name__)
+app.secret_key = "msu_loyalty_secret"
+
+# ----------------- Data Storage -----------------
+if os.path.exists("data.json"):
+    with open("data.json","r") as f:
+        students = json.load(f)
+else:
+    students = {}
+
+admin_key = "12345"
+
+# ----------------- GPS/Campus Helpers -----------------
+def get_location():
+    try:
+        response = requests.get("https://ipinfo.io/json").json()
+        loc = response.get("loc")
+        if loc:
+            lat, lon = map(float, loc.split(","))
+            return lat, lon
+        else:
+            return None, None
+    except:
+        return None, None
+
+def nearest_campus(lat, lon):
+    campus_coords = {
+        "Zvishavane": (-20.330, 30.020),
+        "Gweru": (-19.450, 29.820),
+        "Kwekwe": (-18.930, 29.810),
+        "Harare": (-17.830, 31.050),
+        "On-Campus": (-20.328, 30.020)
+    }
+    if lat is None or lon is None:
+        return "Unknown"
+    distances = {name: geodesic((lat, lon), coords).km for name, coords in campus_coords.items()}
+    return min(distances, key=distances.get)
+
+# ----------------- Reward Calculation -----------------
+def calculate_reward(student, activity):
+    base_points = 5
+    multiplier = 1
+    if student["campus"] == "On-Campus":
+        multiplier += 0.2
+    elif student["campus"] in ["Gweru", "Kwekwe"]:
+        multiplier += 0.1
+    last_5 = [a["activity"] for a in student["activity_history"][-5:]]
+    if activity not in last_5:
+        multiplier += 0.1
+    return int(base_points * multiplier)
+
+# ----------------- Routes -----------------
+@app.route("/", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        name = request.form["name"]
+        password = request.form["password"]
+        if name.lower() == "admin":
+            if password != admin_key:
+                flash("Incorrect admin key!", "error")
+                return redirect(url_for("login"))
+            return redirect(url_for("admin_portal"))
+        else:
+            lat, lon = get_location()
+            campus = nearest_campus(lat, lon)
+            if name not in students:
+                students[name] = {
+                    "password": password,
+                    "points": 0,
+                    "campus": campus,
+                    "activity_history": []
+                }
+                flash(f"New student {name} registered at {campus}.", "info")
+            else:
+                if students[name]["password"] != password:
+                    flash("Incorrect password!", "error")
+                    return redirect(url_for("login"))
+                students[name]["campus"] = campus
+            return redirect(url_for("student_portal", student=name))
+    return render_template("login.html")
+
+@app.route("/student/<student>", methods=["GET", "POST"])
+def student_portal(student):
+    if student not in students:
+        flash("Student not found.", "error")
+        return redirect(url_for("login"))
+
+    student_data = students[student]
+    activities = ["Hackathons","Innovation Projects","Symposiums","Workshops","Community Service","Competitions"]
+
+    if request.method == "POST":
+        activity = request.form["activity"]
+        lat, lon = get_location()
+        campus = nearest_campus(lat, lon)
+        student_data["campus"] = campus
+        student_data["activity_history"].append({
+            "activity": activity,
+            "timestamp": str(datetime.now()),
+            "campus": campus,
+            "lat": lat,
+            "lon": lon
+        })
+        points_earned = calculate_reward(student_data, activity)
+        student_data["points"] += points_earned
+        flash(f"You earned {points_earned} points for {activity} at {campus}!", "success")
+        with open("data.json","w") as f:
+            json.dump(students,f)
+        return redirect(url_for("student_portal", student=student))
+
+    return render_template("student.html", student=student, data=student_data, activities=activities)
+
+@app.route("/admin")
+def admin_portal():
+    return render_template("admin.html", students=students)
+
+@app.route("/admin/chart_data")
+def admin_chart_data():
+    student_names = list(students.keys())
+    total_points = [students[name]['points'] for name in student_names]
+    total_sessions = [len(students[name]['activity_history']) for name in student_names]
+    return jsonify({
+        "names": student_names,
+        "points": total_points,
+        "sessions": total_sessions
+    })
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=True)
